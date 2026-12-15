@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import logging
+from dataclasses import dataclass, field
 from datetime import timedelta
 from uuid import UUID, uuid4
 
@@ -13,10 +14,10 @@ from sqlalchemy import func, select, update
 
 from app.database import SessionLocal
 from app.models import Attempt, Delivery, Event, Subscription
+from app.retry import next_delay
 from app.urls import validate_webhook_url
 
 LEASE_SECONDS = 60
-RETRY_DELAYS = (10, 30)
 logger = logging.getLogger(__name__)
 
 
@@ -72,8 +73,17 @@ def post_webhook(
     return http_status, error_kind
 
 
-def send_delivery(delivery_id: UUID, client: httpx.Client) -> str:
-    """выполняем одну попытку для queued доставки и сохраняем результат"""
+@dataclass(frozen=True)
+class PendingAttempt:
+    delivery_id: UUID
+    attempt_id: UUID
+    number: int
+    url: str = field(repr=False)
+    body: dict = field(repr=False)
+    signing_secret: str | None = field(repr=False)
+
+
+def _claim(delivery_id: UUID) -> PendingAttempt | None:
     attempt_id = uuid4()
     with SessionLocal() as db:
         # забираем доставку только один раз и только для активной подписки
@@ -97,33 +107,34 @@ def send_delivery(delivery_id: UUID, client: httpx.Client) -> str:
             .returning(Delivery)
         )
         if delivery is None:
-            return "skipped"
+            return None
 
         event = db.get(Event, delivery.event_id)
         body = {"id": str(event.id), "type": event.type, "data": event.data}
         subscription = db.get(Subscription, delivery.subscription_id)
-        signing_secret = subscription.signing_secret
-        url = delivery.url
-        attempt_count = delivery.attempt_count
+        attempt = PendingAttempt(
+            delivery_id,
+            attempt_id,
+            delivery.attempt_count,
+            delivery.url,
+            body,
+            subscription.signing_secret,
+        )
         db.add(Attempt(id=attempt_id, delivery_id=delivery_id))
         db.commit()
+        return attempt
 
-    # закрываем транзакцию перед сетевым запросом
-    http_status, error_kind = post_webhook(
-        client, url, body, delivery_id, signing_secret
-    )
 
+def _finish(
+    attempt: PendingAttempt, http_status: int | None, error_kind: str | None
+) -> str:
+    delivery_id, attempt_id = attempt.delivery_id, attempt.attempt_id
+    delay = next_delay(attempt.number, error_kind, http_status)
     status = "succeeded" if error_kind is None else "failed"
     next_attempt_at = None
-    retryable = error_kind in {"timeout", "network_error"} or (
-        http_status is not None
-        and (http_status in {408, 429} or 500 <= http_status < 600)
-    )
-    if retryable and attempt_count <= len(RETRY_DELAYS):
+    if delay is not None:
         status = "queued"
-        next_attempt_at = func.clock_timestamp() + timedelta(
-            seconds=RETRY_DELAYS[attempt_count - 1]
-        )
+        next_attempt_at = func.clock_timestamp() + delay
     with SessionLocal() as db:
         # сохраняем результат только пока доставка принадлежит нашей попытке
         saved_id = db.scalar(
@@ -165,6 +176,17 @@ def send_delivery(delivery_id: UUID, client: httpx.Client) -> str:
         error_kind,
     )
     return status
+
+
+def send_delivery(delivery_id: UUID, client: httpx.Client) -> str:
+    """Keep the HTTP request outside both database transactions."""
+    attempt = _claim(delivery_id)
+    if attempt is None:
+        return "skipped"
+    http_status, error_kind = post_webhook(
+        client, attempt.url, attempt.body, delivery_id, attempt.signing_secret
+    )
+    return _finish(attempt, http_status, error_kind)
 
 
 def main() -> None:

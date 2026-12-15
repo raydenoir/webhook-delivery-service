@@ -1,13 +1,12 @@
 import argparse
 import logging
-from datetime import timedelta
 from uuid import UUID
 
 from sqlalchemy import func, select, update
 
 from app.database import SessionLocal
 from app.models import Attempt, Delivery
-from app.sender import RETRY_DELAYS
+from app.retry import next_delay
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +35,10 @@ def recover_delivery(delivery_id: UUID) -> bool:
         delivery.lease_until = None
         delivery.next_attempt_at = None
         delivery.publish_after = now
-        if 1 <= delivery.attempt_count <= len(RETRY_DELAYS):
+        delay = next_delay(delivery.attempt_count, "lease_expired")
+        if delay is not None:
             delivery.status = "queued"
-            delivery.next_attempt_at = now + timedelta(
-                seconds=RETRY_DELAYS[delivery.attempt_count - 1]
-            )
+            delivery.next_attempt_at = now + delay
         status = delivery.status
         db.commit()
     logger.info(
