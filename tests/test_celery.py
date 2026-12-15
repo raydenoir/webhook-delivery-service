@@ -14,6 +14,7 @@ from app.database import SessionLocal
 from app.models import Attempt, Delivery, Event
 from app.recovery import recover_delivery
 from app.tasks import celery_app, deliver_webhook
+from tests.receiver import lost_response_receiver
 
 pytestmark = [
     pytest.mark.integration,
@@ -60,7 +61,13 @@ def worker(tmp_path):
     queue = "test-" + uuid4().hex
     processes = []
 
-    def start(concurrency: int = 1) -> subprocess.Popen:
+    def start(concurrency: int = 1, *, cert: Path | None = None) -> subprocess.Popen:
+        env = {**os.environ, "CELERY_TEST_RESULTS": str(tmp_path)}
+        env.pop("TEST_RECEIVER_CERT", None)
+        if cert:
+            env.update(
+                TEST_RECEIVER_CERT=str(cert), ALLOWED_WEBHOOK_HOSTS='["127.0.0.1"]'
+            )
         with (tmp_path / f"worker-{len(processes)}.log").open("w") as log:
             process = subprocess.Popen(
                 [
@@ -80,7 +87,7 @@ def worker(tmp_path):
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env={**os.environ, "CELERY_TEST_RESULTS": str(tmp_path)},
+                env=env,
             )
         processes.append(process)
         return process
@@ -181,3 +188,45 @@ def test_time_limit_frees_worker_slot(
     with SessionLocal() as db:
         assert db.get(Delivery, delivery_id).status == "processing"
         assert db.get(Delivery, second_id).attempt_count == 1
+
+
+def test_response_lost_after_commit(queued_delivery, worker, tmp_path):
+    delivery_id, _ = queued_delivery
+    queue, start = worker
+    with lost_response_receiver(tmp_path) as (url, cert, receiver):
+        with SessionLocal.begin() as db:
+            db.get(Delivery, delivery_id).url = url
+        start(cert=cert)
+        job = deliver_webhook.apply_async(args=[str(delivery_id)], queue=queue)
+        wait_for_task(job.id, tmp_path)
+        with SessionLocal() as db:
+            item = db.get(Delivery, delivery_id)
+            assert item.status == "queued" and item.next_attempt_at is not None
+            first = db.scalar(select(Attempt).where(Attempt.delivery_id == delivery_id))
+            assert first.error_kind == "network_error"
+        assert receiver.execute("SELECT * FROM totals").fetchone() == (1, 1)
+
+        # Wait for the real retry delay, then submit to this test's private queue.
+        deadline = time.monotonic() + 16
+        while time.monotonic() < deadline:
+            with SessionLocal() as db:
+                if db.get(Delivery, delivery_id).next_attempt_at <= datetime.now(
+                    timezone.utc
+                ):
+                    break
+            time.sleep(0.1)
+        retry = deliver_webhook.apply_async(args=[str(delivery_id)], queue=queue)
+        wait_for_task(retry.id, tmp_path)
+        wait_for_status(delivery_id, "succeeded")
+        requests = receiver.execute("SELECT * FROM requests").fetchall()
+        assert len(requests) == 2 and requests[0] == requests[1]
+        assert requests[0][0] == str(delivery_id)
+        assert receiver.execute("SELECT * FROM totals").fetchone() == (2, 1)
+        with SessionLocal() as db:
+            attempts = db.scalars(
+                select(Attempt)
+                .where(Attempt.delivery_id == delivery_id)
+                .order_by(Attempt.started_at)
+            ).all()
+            assert [a.http_status for a in attempts] == [None, 204]
+        print("HTTP attempts=2, naive effects=2, deduplicated effects=1")

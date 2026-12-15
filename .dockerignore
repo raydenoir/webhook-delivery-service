@@ -6,4 +6,4 @@
 **/__pycache__
 .pytest_cache
 .ruff_cache
-tests
+tests/__pycache__

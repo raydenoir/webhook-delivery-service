@@ -1,5 +1,6 @@
 import json
 import os
+import ssl
 import time
 from pathlib import Path
 
@@ -29,8 +30,10 @@ def handle(request: httpx.Request) -> httpx.Response:
 
 
 def make_client(**kwargs) -> httpx.Client:
+    if cert := os.environ.get("TEST_RECEIVER_CERT"):
+        return original_client(verify=ssl.create_default_context(cafile=cert), **kwargs)
     return original_client(transport=httpx.MockTransport(handle), **kwargs)
 
 
-# подменяем только получателя, оставляем настоящие Celery и RabbitMQ
+# Для теста обрыва используем TLS на loopback, остальные сценарии изолированы.
 httpx.Client = make_client

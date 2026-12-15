@@ -140,6 +140,21 @@ services:
       timeout: 3s
       retries: 20
 
+  test-runner:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    environment:
+      TEST_DATABASE_URL: postgresql+psycopg://webhook:webhook@postgres-test:5432/webhook_test
+      TEST_BROKER_URL: amqp://webhook:webhook@rabbitmq-test:5672/webhook_test
+      RUN_INTEGRATION_TESTS: "1"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      rabbitmq-test:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   rabbitmq_data:
